@@ -1,12 +1,13 @@
+// Package ai holds the LLM providers and the consensus loop that runs on top of them.
 package ai
 
 import "context"
 
-// LLMProvider define el contrato estricto Multi-Cloud para interactuar con IAs.
+// LLMProvider is the only thing the consensus loop knows about a model.
 type LLMProvider interface {
-	// Ask sends a prompt to the LLM and returns the generated text response.
+	// Ask sends one prompt and returns the text of the answer.
 	Ask(ctx context.Context, prompt string) (string, error)
 
-	// Name returns the provider's human-readable name (e.g., "Google-Gemini").
+	// Name identifies the provider in logs and error messages.
 	Name() string
 }

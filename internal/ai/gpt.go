@@ -1,90 +1,88 @@
 package ai
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 )
 
-// GPTProvider is an LLMProvider implementation for OpenAI's GPT models.
+const (
+	// DefaultGPTModel is used when no model is configured.
+	DefaultGPTModel      = "gpt-6-luna"
+	defaultOpenAIBaseURL = "https://api.openai.com"
+)
+
+// GPTProvider calls the OpenAI Chat Completions API over REST.
 type GPTProvider struct {
 	apiKey     string
+	model      string
+	baseURL    string
 	httpClient *http.Client
 }
 
-// NewGPTProvider creates a new instance of GPTProvider with the given API key.
-func NewGPTProvider(apiKey string) *GPTProvider {
+// NewGPTProvider returns a provider for the given key. An empty model means
+// DefaultGPTModel.
+func NewGPTProvider(apiKey, model string) *GPTProvider {
+	if model == "" {
+		model = DefaultGPTModel
+	}
 	return &GPTProvider{
-		apiKey: apiKey,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second, // SRE Rule: Nunca llamadas de red sin timeout
-		},
+		apiKey:     apiKey,
+		model:      model,
+		baseURL:    defaultOpenAIBaseURL,
+		httpClient: &http.Client{Timeout: 120 * time.Second},
 	}
 }
 
-// Name returns the provider name.
-func (p *GPTProvider) Name() string {
-	return "OpenAI-GPT"
+// Name implements LLMProvider.
+func (p *GPTProvider) Name() string { return "gpt" }
+
+type gptMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
 }
 
-// Ask sends the prompt to the OpenAI GPT API and returns the response.
+type gptRequest struct {
+	Model    string       `json:"model"`
+	Messages []gptMessage `json:"messages"`
+}
+
+type gptResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+			Refusal string `json:"refusal"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+}
+
+// Ask implements LLMProvider.
 func (p *GPTProvider) Ask(ctx context.Context, prompt string) (string, error) {
-	// Estructura estricta para evitar Heap Allocations masivas (Regla SRE #2)
-	type message struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	}
-	type payload struct {
-		Model    string    `json:"model"`
-		Messages []message `json:"messages"`
+	if p.apiKey == "" {
+		return "", errors.New("gpt: OPENAI_API_KEY is not set")
 	}
 
-	body := payload{
-		Model: "gpt-4o",
-		Messages: []message{
-			{Role: "user", Content: prompt},
-		},
+	url := p.baseURL + "/v1/chat/completions"
+	header := http.Header{"Authorization": []string{"Bearer " + p.apiKey}}
+	request := gptRequest{Model: p.model, Messages: []gptMessage{{Role: "user", Content: prompt}}}
+
+	var response gptResponse
+	if err := postJSON(ctx, p.httpClient, p.Name(), url, header, request, &response); err != nil {
+		return "", err
 	}
 
-	jsonBytes, err := json.Marshal(body)
-	if err != nil {
-		return "", fmt.Errorf("fallo serializando request a GPT: %w", err)
+	if len(response.Choices) == 0 {
+		return "", errors.New("gpt returned no choices")
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.openai.com/v1/chat/completions", bytes.NewBuffer(jsonBytes))
-	if err != nil {
-		return "", fmt.Errorf("fallo construyendo request GPT: %w", err)
+	choice := response.Choices[0]
+	if choice.Message.Refusal != "" {
+		return "", fmt.Errorf("gpt declined the request: %s", choice.Message.Refusal)
 	}
-
-	req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("error de red contactando OpenAI: %w", err)
+	if choice.Message.Content == "" {
+		return "", fmt.Errorf("gpt returned no text (finish reason %q)", choice.FinishReason)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("OpenAI respondio error HTTP %d", resp.StatusCode)
-	}
-
-	// Parseo simple para PoC (Idealmente con structs estrictos)
-	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("fallo decodificando respuesta GPT: %w", err)
-	}
-
-	// Extraemos el texto de forma defensiva
-	choices, ok := result["choices"].([]interface{})
-	if !ok || len(choices) == 0 {
-		return "", fmt.Errorf("formato de respuesta inesperado de GPT")
-	}
-	firstChoice := choices[0].(map[string]interface{})
-	messageContent := firstChoice["message"].(map[string]interface{})
-
-	return fmt.Sprintf("%v", messageContent["content"]), nil
+	return choice.Message.Content, nil
 }
