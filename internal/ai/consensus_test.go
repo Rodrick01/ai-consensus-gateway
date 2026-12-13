@@ -118,11 +118,14 @@ func TestReplyWithoutPrefixCountsAsRejection(t *testing.T) {
 
 func TestGivesUpAfterMaxIterations(t *testing.T) {
 	thinker := &scriptedProvider{name: "thinker", replies: []string{"a", "b", "c", "d"}}
-	auditor := &scriptedProvider{name: "auditor", replies: []string{"[REJECTED] no", "[REJECTED] no", "[REJECTED] no", "[APPROVED] late"}}
+	auditor := &scriptedProvider{name: "auditor", replies: []string{"[REJECTED] too vague", "[REJECTED] too vague", "[REJECTED] too vague", "[APPROVED] late"}}
 
 	got, err := newTestEngine(thinker, auditor).GenerateConsensus(context.Background(), "ctx", "goal")
-	if err == nil {
-		t.Fatalf("expected an error, got %q", got)
+	if !errors.Is(err, ErrNoConsensus) {
+		t.Fatalf("got %q and %v, want ErrNoConsensus", got, err)
+	}
+	if !strings.Contains(err.Error(), "too vague") {
+		t.Errorf("got %v, want it to carry the last feedback", err)
 	}
 	if len(thinker.prompts) != MaxIterations || len(auditor.prompts) != MaxIterations {
 		t.Errorf("want %d rounds, got thinker=%d auditor=%d", MaxIterations, len(thinker.prompts), len(auditor.prompts))

@@ -1,67 +1,188 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/Rodrick01/ai-consensus-gateway/internal/ai"
 )
 
-// MockProvider implementa LLMProvider para evitar gastar tokens reales en tests
-type MockProvider struct {
-	name     string
-	response string
+// fakeProvider answers every prompt with the same reply or the same error.
+type fakeProvider struct {
+	name  string
+	reply string
+	err   error
+	calls int
 }
 
-func (m *MockProvider) Ask(ctx context.Context, prompt string) (string, error) {
-	return m.response, nil
+func (f *fakeProvider) Ask(context.Context, string) (string, error) {
+	f.calls++
+	return f.reply, f.err
 }
 
-func (m *MockProvider) Name() string {
-	return m.name
+func (f *fakeProvider) Name() string { return f.name }
+
+func newTestHandler(providers map[string]ai.LLMProvider) http.Handler {
+	gw := &gateway{
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		providers: providers,
+	}
+	return gw.routes()
 }
 
-func TestConsensusHandler(t *testing.T) {
-	// Reemplazamos la función getProvider global (o inyectamos en un diseño más robusto)
-	// Para este test de integración de API, sobreescribimos la lógica del handler para usar mocks,
-	// o mejor, testeamos que el JSON parsing del Request sea correcto.
+func postConsensus(t *testing.T, handler http.Handler, body string) (*httptest.ResponseRecorder, ConsensusResponse) {
+	t.Helper()
 
-	reqBody := ConsensusRequest{
-		Context:   "Datos de ventas de heladeras 2026: Ene=100, Feb=150, Mar=80",
-		Objective: "¿Cuál fue el mejor mes de ventas de heladeras?",
-		Thinker:   "gemini",
-		Auditor:   "claude",
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/consensus", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	var decoded ConsensusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("the response is not JSON: %v (%q)", err, rec.Body.String())
+	}
+	return rec, decoded
+}
+
+func TestConsensusReturnsTheApprovedAnswer(t *testing.T) {
+	handler := newTestHandler(map[string]ai.LLMProvider{
+		"gemini": &fakeProvider{name: "gemini", reply: "42"},
+		"claude": &fakeProvider{name: "claude", reply: "[APPROVED] 42"},
+	})
+
+	rec, got := postConsensus(t, handler, `{"context":"c","objective":"o","thinker":"gemini","auditor":"claude"}`)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if got.ConsensusResult != "42" || got.Error != "" {
+		t.Errorf("got %+v, want the approved answer and no error", got)
+	}
+	if contentType := rec.Header().Get("Content-Type"); contentType != "application/json" {
+		t.Errorf("got Content-Type %q, want application/json", contentType)
+	}
+}
+
+func TestEmptyRolesUseTheDefaultProvider(t *testing.T) {
+	gemini := &fakeProvider{name: "gemini", reply: "[APPROVED] ok"}
+	handler := newTestHandler(map[string]ai.LLMProvider{"gemini": gemini})
+
+	rec, got := postConsensus(t, handler, `{"context":"c","objective":"o"}`)
+
+	if rec.Code != http.StatusOK || got.ConsensusResult != "ok" {
+		t.Fatalf("got status %d and %+v, want 200 and \"ok\"", rec.Code, got)
+	}
+	if gemini.calls != 2 {
+		t.Errorf("the default provider was called %d times, want 2 (thinker and auditor)", gemini.calls)
+	}
+}
+
+func TestBadRequests(t *testing.T) {
+	handler := newTestHandler(map[string]ai.LLMProvider{
+		"gemini": &fakeProvider{name: "gemini", reply: "[APPROVED] ok"},
+	})
+
+	tests := []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{"invalid JSON", `{"context":`, "invalid JSON"},
+		{"missing objective", `{"context":"c"}`, "context and objective are required"},
+		{"missing context", `{"objective":"o"}`, "context and objective are required"},
+		{"unknown thinker", `{"context":"c","objective":"o","thinker":"nope"}`, `unknown provider "nope"`},
+		{"unknown auditor", `{"context":"c","objective":"o","auditor":"nope"}`, `unknown provider "nope"`},
 	}
 
-	bodyBytes, _ := json.Marshal(reqBody)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/consensus", bytes.NewBuffer(bodyBytes))
-	req.Header.Set("Content-Type", "application/json")
-
-	_ = httptest.NewRecorder()
-
-	// Como getProvider usa env vars y llama APIs reales, vamos a forzar una validación de bad request primero
-	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/consensus", bytes.NewBuffer([]byte(`{}`)))
-	wBad := httptest.NewRecorder()
-
-	consensusHandler(wBad, badReq)
-
-	if wBad.Code != http.StatusBadRequest {
-		t.Errorf("Esperaba status 400 Bad Request, recibí %d", wBad.Code)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec, got := postConsensus(t, handler, tt.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("got status %d, want 400", rec.Code)
+			}
+			if got.Error != tt.wantError {
+				t.Errorf("got error %q, want %q", got.Error, tt.wantError)
+			}
+		})
 	}
+}
 
-	// Test Health Check
-	reqHealth := httptest.NewRequest(http.MethodGet, "/health", nil)
-	wHealth := httptest.NewRecorder()
-	healthHandler(wHealth, reqHealth)
+func TestNoConsensusIsUnprocessable(t *testing.T) {
+	handler := newTestHandler(map[string]ai.LLMProvider{
+		"gemini": &fakeProvider{name: "gemini", reply: "draft"},
+		"claude": &fakeProvider{name: "claude", reply: "[REJECTED] not good enough"},
+	})
 
-	if wHealth.Code != http.StatusOK {
-		t.Errorf("Esperaba status 200 OK para /health, recibí %d", wHealth.Code)
+	rec, got := postConsensus(t, handler, `{"context":"c","objective":"o","thinker":"gemini","auditor":"claude"}`)
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("got status %d, want 422", rec.Code)
 	}
+	if !strings.Contains(got.Error, "no consensus") {
+		t.Errorf("got error %q, want it to say there was no consensus", got.Error)
+	}
+}
 
-	// Un test simple de validez de structs
-	if reqBody.Context == "" {
-		t.Error("El contexto no debería estar vacío")
+func TestProviderFailureIsBadGateway(t *testing.T) {
+	handler := newTestHandler(map[string]ai.LLMProvider{
+		"gemini": &fakeProvider{name: "gemini", err: errors.New("provider down")},
+	})
+
+	rec, got := postConsensus(t, handler, `{"context":"c","objective":"o"}`)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("got status %d, want 502", rec.Code)
+	}
+	if !strings.Contains(got.Error, "provider down") {
+		t.Errorf("got error %q, want it to carry the provider's error", got.Error)
+	}
+}
+
+func TestBodyTooLarge(t *testing.T) {
+	handler := newTestHandler(map[string]ai.LLMProvider{
+		"gemini": &fakeProvider{name: "gemini", reply: "[APPROVED] ok"},
+	})
+	body := `{"context":"` + strings.Repeat("a", maxRequestBody) + `","objective":"o"}`
+
+	rec, _ := postConsensus(t, handler, body)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("got status %d, want 413", rec.Code)
+	}
+}
+
+func TestConsensusRejectsOtherMethods(t *testing.T) {
+	handler := newTestHandler(nil)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/consensus", nil))
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("got status %d, want 405", rec.Code)
+	}
+}
+
+func TestHealth(t *testing.T) {
+	handler := newTestHandler(nil)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("the response is not JSON: %v", err)
+	}
+	if body["status"] != "UP" {
+		t.Errorf("got status field %q, want UP", body["status"])
 	}
 }

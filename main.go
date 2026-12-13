@@ -1,124 +1,180 @@
+// Command ai-consensus-gateway serves a REST API where one LLM drafts an answer and a
+// second one reviews it.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/Rodrick01/ai-consensus-gateway/internal/ai"
 )
 
-// ConsensusRequest represents the incoming JSON request for the consensus endpoint.
+const (
+	// defaultProvider is used for a role the request leaves empty.
+	defaultProvider = "gemini"
+
+	// maxRequestBody caps the size of a consensus request.
+	maxRequestBody = 1 << 20
+
+	// consensusTimeout bounds one request, all rounds included.
+	consensusTimeout = 120 * time.Second
+)
+
+// ConsensusRequest is the body of POST /api/v1/consensus.
 type ConsensusRequest struct {
-	Context   string `json:"context"`           // The raw data or context for the AI.
-	Objective string `json:"objective"`         // The objective or problem to solve.
-	Thinker   string `json:"thinker,omitempty"` // The primary AI provider (e.g., "gemini", "claude", "gpt").
-	Auditor   string `json:"auditor,omitempty"` // The auditing AI provider (e.g., "gemini", "claude", "gpt").
+	Context   string `json:"context"`
+	Objective string `json:"objective"`
+	Thinker   string `json:"thinker,omitempty"`
+	Auditor   string `json:"auditor,omitempty"`
 }
 
-// ConsensusResponse represents the JSON response returned by the consensus endpoint.
+// ConsensusResponse is the answer of POST /api/v1/consensus.
 type ConsensusResponse struct {
-	ConsensusResult string `json:"consensus_result"` // The final agreed-upon solution.
-	Error           string `json:"error,omitempty"`  // Error message, if any occurred.
+	ConsensusResult string `json:"consensus_result,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
-var logger *slog.Logger
-
-// getProvider returns the requested LLMProvider based on the given name.
-// It defaults to Gemini if the provider is unknown or empty.
-func getProvider(name string) ai.LLMProvider {
-	switch name {
-	case "claude":
-		return ai.NewClaudeProvider(os.Getenv("ANTHROPIC_API_KEY"))
-	case "gpt":
-		return ai.NewGPTProvider(os.Getenv("OPENAI_API_KEY"))
-	case "gemini":
-		fallthrough
-	default:
-		// Default to Gemini si no se especifica
-		return ai.NewGeminiProvider(os.Getenv("GEMINI_API_KEY"))
-	}
+// gateway holds what the HTTP handlers need.
+type gateway struct {
+	logger    *slog.Logger
+	providers map[string]ai.LLMProvider
 }
 
-// consensusHandler processes requests to the consensus endpoint.
-// It orchestrates the Dual-LLM Verification process by invoking the Thinker and Auditor AIs.
-func consensusHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Método no permitido. Usa POST.", http.StatusMethodNotAllowed)
-		return
-	}
+// routes returns the HTTP handler of the gateway.
+func (g *gateway) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", g.handleHealth)
+	mux.HandleFunc("POST /api/v1/consensus", g.handleConsensus)
+	return mux
+}
 
+// provider returns the provider registered under name, or the default one when name is
+// empty.
+func (g *gateway) provider(name string) (ai.LLMProvider, error) {
+	if name == "" {
+		name = defaultProvider
+	}
+	provider, ok := g.providers[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown provider %q", name)
+	}
+	return provider, nil
+}
+
+func (g *gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "UP", "service": "ai-consensus-gateway"})
+}
+
+func (g *gateway) handleConsensus(w http.ResponseWriter, r *http.Request) {
 	var req ConsensusRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "JSON inválido", http.StatusBadRequest)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	defer r.Body.Close()
 
 	if req.Context == "" || req.Objective == "" {
-		http.Error(w, "context y objective son obligatorios", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "context and objective are required")
 		return
 	}
 
-	thinker := getProvider(req.Thinker)
-	auditor := getProvider(req.Auditor)
+	thinker, err := g.provider(req.Thinker)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	auditor, err := g.provider(req.Auditor)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
-	engine := ai.NewConsensusEngine(logger, thinker, auditor)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), consensusTimeout)
 	defer cancel()
 
-	result, err := engine.GenerateConsensus(ctx, req.Context, req.Objective)
-
-	w.Header().Set("Content-Type", "application/json")
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ConsensusResponse{Error: err.Error()})
-		return
+	result, err := ai.NewConsensusEngine(g.logger, thinker, auditor).GenerateConsensus(ctx, req.Context, req.Objective)
+	switch {
+	case errors.Is(err, ai.ErrNoConsensus):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case err != nil:
+		g.logger.ErrorContext(ctx, "consensus failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusBadGateway, err.Error())
+	default:
+		writeJSON(w, http.StatusOK, ConsensusResponse{ConsensusResult: result})
 	}
-
-	json.NewEncoder(w).Encode(ConsensusResponse{ConsensusResult: result})
 }
 
-// healthHandler provides a simple Liveness/Readiness probe endpoint.
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method Not Allowed. Use GET.", http.StatusMethodNotAllowed)
-		return
-	}
+func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "UP", "service": "ai-consensus-gateway"})
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, ConsensusResponse{Error: message})
+}
+
+// providersFromEnv builds the three providers from the environment.
+func providersFromEnv() map[string]ai.LLMProvider {
+	return map[string]ai.LLMProvider{
+		"gemini": ai.NewGeminiProvider(os.Getenv("GEMINI_API_KEY"), os.Getenv("GEMINI_MODEL")),
+		"claude": ai.NewClaudeProvider(os.Getenv("ANTHROPIC_MODEL")),
+		"gpt":    ai.NewGPTProvider(os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_MODEL")),
+	}
 }
 
 func main() {
-	logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	}))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/consensus", consensusHandler)
-	mux.HandleFunc("/health", healthHandler)
-
-	logger.Info("Iniciando AI Consensus Gateway", slog.String("puerto", port))
-
+	gw := &gateway{logger: logger, providers: providersFromEnv()}
 	server := &http.Server{
-		Addr:         ":" + port,
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 130 * time.Second, // Alto porque LLMs son lentos
+		Addr:              ":" + port,
+		Handler:           gw.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		// A consensus can take several model calls: leave room for all of them.
+		WriteTimeout: consensusTimeout + 10*time.Second,
 	}
 
-	if err := server.ListenAndServe(); err != nil {
-		logger.Error("Fallo al iniciar el servidor", slog.String("error", err.Error()))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Info("listening", slog.String("addr", server.Addr))
+		serveErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		logger.Error("server failed", slog.String("error", err.Error()))
+		os.Exit(1)
+	case <-ctx.Done():
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		logger.Error("shutdown failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
+	logger.Info("stopped")
 }

@@ -2,55 +2,34 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 )
 
-// ConsensusEngine maneja el debate entre dos LLMs distintos para tomar decisiones seguras.
-type ConsensusEngine struct {
-	logger  *slog.Logger
-	thinker LLMProvider // The primary AI that designs the solution.
-	auditor LLMProvider // The strict AI that audits the solution.
-}
-
-// NewConsensusEngine initializes and returns a new ConsensusEngine instance.
-// It requires a logger and two LLM providers for the Thinker and Auditor roles.
-func NewConsensusEngine(logger *slog.Logger, thinker, auditor LLMProvider) *ConsensusEngine {
-	return &ConsensusEngine{
-		logger:  logger,
-		thinker: thinker,
-		auditor: auditor,
-	}
-}
-
-// MaxIterations define el número máximo de veces que Thinker y Auditor iterarán para alcanzar un consenso.
+// MaxIterations is how many rounds the thinker and the auditor get to agree.
 const MaxIterations = 3
 
-// GenerateConsensus ejecuta la arquitectura "Dual LLM Verification" de manera iterativa.
-func (ce *ConsensusEngine) GenerateConsensus(ctx context.Context, contextData, objective string) (string, error) {
-	ce.logger.InfoContext(ctx, "Iniciando consenso AI Multi-Cloud",
-		slog.String("thinker", ce.thinker.Name()),
-		slog.String("auditor", ce.auditor.Name()),
-	)
+// ErrNoConsensus is returned when the auditor has not approved a proposal after
+// MaxIterations rounds.
+var ErrNoConsensus = errors.New("no consensus")
 
-	var lastProposal string
-	var auditorFeedback string
+const (
+	approvedPrefix = "[APPROVED]"
+	rejectedPrefix = "[REJECTED]"
+)
 
-	for i := 1; i <= MaxIterations; i++ {
-		ce.logger.InfoContext(ctx, "Iniciando iteración de consenso", slog.Int("iteracion", i))
-
-		// FASE 1: Creación (Thinker)
-		var promptThinker string
-		if i == 1 {
-			promptThinker = fmt.Sprintf(`Analiza el siguiente contexto y resuelve el objetivo solicitado. Devuelve ÚNICAMENTE la respuesta o el código final, sin explicaciones ni formato markdown a menos que se solicite en el objetivo.
+// The prompts are written in Spanish on purpose: it is the language the gateway is used in.
+const (
+	thinkerPrompt = `Analiza el siguiente contexto y resuelve el objetivo solicitado. Devuelve ÚNICAMENTE la respuesta o el código final, sin explicaciones ni formato markdown a menos que se solicite en el objetivo.
 Contexto:
 %s
 
 Objetivo:
-%s`, contextData, objective)
-		} else {
-			promptThinker = fmt.Sprintf(`Eres la IA principal (Thinker). Has propuesto una solución, pero la IA auditora la ha rechazado con el siguiente feedback.
+%s`
+
+	thinkerRetryPrompt = `Eres la IA principal (Thinker). Has propuesto una solución, pero la IA auditora la ha rechazado con el siguiente feedback.
 Corrige tu propuesta según el feedback del auditor. Devuelve ÚNICAMENTE la respuesta o el código final corregido.
 
 Contexto original:
@@ -63,19 +42,9 @@ Tu propuesta anterior:
 %s
 
 Feedback del auditor:
-%s`, contextData, objective, lastProposal, auditorFeedback)
-		}
+%s`
 
-		proposedSolution, err := ce.thinker.Ask(ctx, promptThinker)
-		if err != nil {
-			return "", fmt.Errorf("la IA primaria [%s] falló al pensar en la iteración %d: %w", ce.thinker.Name(), i, err)
-		}
-
-		lastProposal = proposedSolution
-		ce.logger.DebugContext(ctx, "Propuesta generada por IA primaria", slog.Int("len", len(proposedSolution)), slog.Int("iteracion", i))
-
-		// FASE 2: Auditoría (Auditor)
-		promptAuditor := fmt.Sprintf(`Actúa como un auditor experto y estricto. Revisa la siguiente propuesta para cumplir el objetivo dado en base al contexto.
+	auditorPrompt = `Actúa como un auditor experto y estricto. Revisa la siguiente propuesta para cumplir el objetivo dado en base al contexto.
 Si la propuesta es correcta, cumple el objetivo y no tiene errores, responde ÚNICAMENTE comenzando con "[APPROVED]" seguido de la propuesta final.
 Si la propuesta tiene errores, alucinaciones o rompe buenas prácticas, responde ÚNICAMENTE comenzando con "[REJECTED]" seguido de una breve explicación de qué está mal y cómo la IA principal debe corregirlo.
 
@@ -86,35 +55,77 @@ Objetivo original:
 %s
 
 Propuesta a auditar:
-%s`, contextData, objective, proposedSolution)
+%s`
+)
 
-		auditResponse, err := ce.auditor.Ask(ctx, promptAuditor)
+// ConsensusEngine runs the loop between a model that drafts and a model that reviews.
+type ConsensusEngine struct {
+	logger  *slog.Logger
+	thinker LLMProvider
+	auditor LLMProvider
+}
+
+// NewConsensusEngine returns an engine that drafts with thinker and reviews with auditor.
+func NewConsensusEngine(logger *slog.Logger, thinker, auditor LLMProvider) *ConsensusEngine {
+	return &ConsensusEngine{logger: logger, thinker: thinker, auditor: auditor}
+}
+
+// GenerateConsensus asks the thinker for a proposal and the auditor for a verdict. A
+// rejected proposal goes back to the thinker with the auditor's feedback. It returns the
+// approved answer, or an error that wraps ErrNoConsensus after MaxIterations rounds.
+func (ce *ConsensusEngine) GenerateConsensus(ctx context.Context, contextData, objective string) (string, error) {
+	logger := ce.logger.With(
+		slog.String("thinker", ce.thinker.Name()),
+		slog.String("auditor", ce.auditor.Name()),
+	)
+
+	var proposal, feedback string
+
+	for round := 1; round <= MaxIterations; round++ {
+		prompt := fmt.Sprintf(thinkerPrompt, contextData, objective)
+		if round > 1 {
+			prompt = fmt.Sprintf(thinkerRetryPrompt, contextData, objective, proposal, feedback)
+		}
+
+		var err error
+		proposal, err = ce.thinker.Ask(ctx, prompt)
 		if err != nil {
-			return "", fmt.Errorf("la IA auditora [%s] falló al validar en la iteración %d: %w", ce.auditor.Name(), i, err)
+			return "", fmt.Errorf("thinker %s failed in round %d: %w", ce.thinker.Name(), round, err)
 		}
 
-		ce.logger.DebugContext(ctx, "Respuesta del auditor recibida", slog.Int("len", len(auditResponse)), slog.Int("iteracion", i))
+		verdict, err := ce.auditor.Ask(ctx, fmt.Sprintf(auditorPrompt, contextData, objective, proposal))
+		if err != nil {
+			return "", fmt.Errorf("auditor %s failed in round %d: %w", ce.auditor.Name(), round, err)
+		}
+		verdict = strings.TrimSpace(verdict)
 
-		// Analizar la respuesta del Auditor
-		auditResponse = strings.TrimSpace(auditResponse)
-		if strings.HasPrefix(strings.ToUpper(auditResponse), "[APPROVED]") {
-			ce.logger.InfoContext(ctx, "Consenso alcanzado exitosamente", slog.Int("iteraciones_totales", i))
-			finalSolution := strings.TrimSpace(auditResponse[len("[APPROVED]"):])
-			// En caso de que el auditor haya devuelto solo [APPROVED] sin la propuesta:
-			if finalSolution == "" {
-				finalSolution = proposedSolution
+		if rest, ok := cutPrefixFold(verdict, approvedPrefix); ok {
+			logger.InfoContext(ctx, "proposal approved", slog.Int("round", round))
+			// The auditor may answer with the prefix alone: the proposal is then the answer.
+			if rest == "" {
+				return proposal, nil
 			}
-			return finalSolution, nil
-		} else if strings.HasPrefix(strings.ToUpper(auditResponse), "[REJECTED]") {
-			auditorFeedback = strings.TrimSpace(auditResponse[len("[REJECTED]"):])
-			ce.logger.WarnContext(ctx, "Propuesta rechazada por el auditor, se requiere corrección", slog.Int("iteracion", i))
-		} else {
-			// El auditor no siguió las instrucciones estrictas. Asumimos rechazo e intentamos extraer el texto como feedback.
-			ce.logger.WarnContext(ctx, "El auditor no usó prefijos [APPROVED]/[REJECTED]. Se asume rechazo por seguridad.", slog.Int("iteracion", i))
-			auditorFeedback = auditResponse
+			return rest, nil
 		}
+
+		if rest, ok := cutPrefixFold(verdict, rejectedPrefix); ok {
+			feedback = rest
+		} else {
+			// A verdict with neither prefix is treated as a rejection and passed back whole.
+			feedback = verdict
+		}
+		logger.WarnContext(ctx, "proposal rejected", slog.Int("round", round))
 	}
 
-	ce.logger.ErrorContext(ctx, "No se pudo alcanzar el consenso después de las iteraciones máximas", slog.Int("max_iteraciones", MaxIterations))
-	return "", fmt.Errorf("no se pudo alcanzar consenso entre Thinker (%s) y Auditor (%s) despues de %d iteraciones. Último feedback: %s", ce.thinker.Name(), ce.auditor.Name(), MaxIterations, auditorFeedback)
+	return "", fmt.Errorf("%w between %s and %s after %d rounds; last feedback: %s",
+		ErrNoConsensus, ce.thinker.Name(), ce.auditor.Name(), MaxIterations, feedback)
+}
+
+// cutPrefixFold reports whether s starts with prefix, ignoring case, and returns the
+// trimmed rest.
+func cutPrefixFold(s, prefix string) (string, bool) {
+	if len(s) < len(prefix) || !strings.EqualFold(s[:len(prefix)], prefix) {
+		return "", false
+	}
+	return strings.TrimSpace(s[len(prefix):]), true
 }
