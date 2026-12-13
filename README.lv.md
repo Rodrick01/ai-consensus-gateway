@@ -6,7 +6,7 @@ Tā nodrošina REST API, kas pieņem jebkuru kontekstu un mērķi, nodod to "Dom
 
 ## Funkcijas
 * **Agnostisks un ģenērisks:** Nav piesaistīts konkrētiem lietošanas gadījumiem. Pieņem jebkuru teksta uzvedni.
-* **Multi-Cloud:** Katram pieprasījumam izvēlieties, kurš AI darbojas kā Domātājs un kurš kā Revidents. Atbalstītie pakalpojumu sniedzēji: Google Gemini (`gemini`), Anthropic Claude (`claude`), OpenAI GPT-4o (`gpt`).
+* **Multi-Cloud:** Katram pieprasījumam izvēlieties, kurš AI darbojas kā Domātājs un kurš kā Revidents. Atbalstītie pakalpojumu sniedzēji: Google Gemini (`gemini`), Anthropic Claude (`claude`), OpenAI (`gpt`).
 * **Sagatavots SRE:** Izveidots Go valodā ar stingru saskarņu nodalīšanu, konteksta noildzēm (timeouts), strukturētu JSON reģistrēšanu (logging) un Kubernetes gatavām `/health` zondēm.
 
 ## Lietošana
