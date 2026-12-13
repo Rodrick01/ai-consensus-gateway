@@ -25,7 +25,23 @@ export OPENAI_API_KEY="tu-key"
 go run .
 ```
 
-Escucha en el puerto 8080, o en `PORT` si está definida.
+| Variable | Valor por defecto | Qué define |
+|---|---|---|
+| `PORT` | `8080` | El puerto donde escucha |
+| `GEMINI_API_KEY` | | La clave de `gemini` |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` | El modelo de Gemini |
+| `ANTHROPIC_API_KEY` | | La clave de `claude` |
+| `ANTHROPIC_MODEL` | `claude-opus-5-5` | El modelo de Claude |
+| `OPENAI_API_KEY` | | La clave de `gpt` |
+| `OPENAI_MODEL` | `gpt-6-luna` | El modelo de OpenAI |
+
+Los modelos por defecto eran los vigentes en diciembre de 2026. Los proveedores retiran
+modelos, así que conviene mirar su página de modelos antes de confiar en un valor por
+defecto.
+
+A Claude se lo llama con el SDK oficial de Go; a Gemini y a OpenAI, por REST. Cuando Claude
+rechaza un pedido por política, la API puede atenderlo con otro modelo dentro de la misma
+llamada (respaldo del lado del servidor). Un rechazo que igual vuelve es un error.
 
 ## API
 
@@ -41,18 +57,33 @@ Escucha en el puerto 8080, o en `PORT` si está definida.
 }
 ```
 
-La respuesta es `{"consensus_result": "..."}`, o `{"error": "..."}` con estado 500.
+| Estado | Qué significa | Cuerpo |
+|---|---|---|
+| 200 | El auditor aprobó una respuesta | `{"consensus_result": "..."}` |
+| 400 | JSON inválido, falta un campo o el proveedor no existe | `{"error": "..."}` |
+| 413 | El cuerpo pesa más de 1 MiB | `{"error": "..."}` |
+| 422 | No hubo aprobación después de tres rondas | `{"error": "..."}` |
+| 502 | Falló un proveedor | `{"error": "..."}` |
 
 ## Pruebas
 
-`go test ./...` cubre el ciclo de consenso con proveedores guionados: aprobación, rechazo y
-reintento, abandono después de tres rondas y errores del proveedor. También prueba la
-validación del pedido y el endpoint de salud. Ninguna prueba llama a un proveedor real.
+`go test ./...` cubre:
 
-La integración continua corre `gofmt`, `go vet`, `go build` y `go test` en cada push.
+- El ciclo de consenso: aprobación, rechazo y reintento, abandono después de tres rondas y
+  errores del proveedor.
+- La API HTTP, del pedido al código de estado, con proveedores guionados.
+- Cada proveedor contra un servidor HTTP local: el pedido que manda, la respuesta que lee y
+  los errores que informa.
+
+Ninguna prueba llama a un proveedor real. La integración continua corre `gofmt`, `go vet`,
+`go build` y `go test` en cada push.
 
 ## Límites
 
 - No tiene autenticación ni límite de pedidos. No exponerlo así como está.
-- El handler HTTP arma sus proveedores desde el entorno, así que el camino completo del
-  pedido no está probado de punta a punta.
+- Los proveedores no se ejercitaron contra las API reales desde la integración continua de
+  este repo: las pruebas usan servidores locales.
+
+## Licencia
+
+MIT. Ver [LICENSE](LICENSE).
