@@ -1,36 +1,58 @@
-# AI Consensus Gateway
+# ai-consensus-gateway
 
-Un API Gateway profesional y multi-nube que implementa la arquitectura de **Verificación Dual-LLM**.
+Un gateway REST chico, escrito en Go. Un LLM redacta una respuesta y otro la revisa, hasta
+tres rondas.
 
-Expone una API REST que toma cualquier contexto y objetivo, se lo pasa a un LLM "Pensador" para generar una solución, y luego le pasa esa solución a un LLM "Auditor" para verificarla, corregirla y validarla antes de devolver la respuesta final.
+También en [inglés](README.md) y, en una versión más corta, en [letón](README.lv.md).
 
-## Características
-* **Agnóstico y Genérico:** No está atado a casos de uso específicos. Acepta cualquier prompt de texto.
-* **Multi-Cloud:** Elige qué IA actúa como Pensador y cuál como Auditor por petición. Proveedores soportados: Google Gemini (`gemini`), Anthropic Claude (`claude`), OpenAI GPT-4o (`gpt`).
-* **Listo para SRE:** Construido en Go con segregación estricta de interfaces, timeouts de contexto, logs estructurados en JSON y endpoints `/health` listos para Kubernetes.
+## Cómo funciona
 
-## Uso
+1. `POST /api/v1/consensus` recibe un contexto y un objetivo.
+2. El modelo "thinker" escribe una propuesta.
+3. El modelo "auditor" contesta `[APPROVED]`, o `[REJECTED]` con sus observaciones.
+4. Una propuesta rechazada vuelve al thinker con esas observaciones. Si después de tres
+   rondas no hay aprobación, el pedido falla. Una respuesta sin ninguno de los dos prefijos
+   cuenta como rechazo.
 
-### 1. Variables de Entorno
+Los proveedores se eligen por pedido: `gemini` (el predeterminado), `claude` o `gpt`.
+
+## Cómo se corre
+
 ```bash
 export GEMINI_API_KEY="tu-key"
 export ANTHROPIC_API_KEY="tu-key"
 export OPENAI_API_KEY="tu-key"
+go run .
 ```
 
-### 2. Ejecutar el Gateway
-```bash
-go run main.go
-```
+Escucha en el puerto 8080, o en `PORT` si está definida.
 
-### 3. Endpoints de la API
-- `GET /health`: Sonda de Liveness/Readiness.
-- `POST /api/v1/consensus`: El endpoint principal de consenso.
+## API
+
+- `GET /health`: sonda de liveness y readiness.
+- `POST /api/v1/consensus`:
+
 ```json
 {
-  "context": "Tus datos crudos van aquí",
-  "objective": "Lo que quieres lograr",
+  "context": "Tus datos crudos van acá",
+  "objective": "Lo que querés lograr",
   "thinker": "claude",
   "auditor": "gemini"
 }
 ```
+
+La respuesta es `{"consensus_result": "..."}`, o `{"error": "..."}` con estado 500.
+
+## Pruebas
+
+`go test ./...` cubre el ciclo de consenso con proveedores guionados: aprobación, rechazo y
+reintento, abandono después de tres rondas y errores del proveedor. También prueba la
+validación del pedido y el endpoint de salud. Ninguna prueba llama a un proveedor real.
+
+La integración continua corre `gofmt`, `go vet`, `go build` y `go test` en cada push.
+
+## Límites
+
+- No tiene autenticación ni límite de pedidos. No exponerlo así como está.
+- El handler HTTP arma sus proveedores desde el entorno, así que el camino completo del
+  pedido no está probado de punta a punta.

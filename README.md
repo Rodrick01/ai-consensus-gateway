@@ -5,7 +5,7 @@
 A small REST gateway in Go. One LLM drafts an answer and a second one reviews it, for up to
 three rounds.
 
-Also in [Spanish](README.es.md) and [Latvian](README.lv.md).
+Also in [Spanish](README.es.md) and, in a shorter version, in [Latvian](README.lv.md).
 
 ## How it works
 
