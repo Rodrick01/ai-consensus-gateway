@@ -29,8 +29,8 @@ const MaxIterations = 3
 
 // GenerateConsensus ejecuta la arquitectura "Dual LLM Verification" de manera iterativa.
 func (ce *ConsensusEngine) GenerateConsensus(ctx context.Context, contextData, objective string) (string, error) {
-	ce.logger.InfoContext(ctx, "Iniciando consenso AI Multi-Cloud", 
-		slog.String("thinker", ce.thinker.Name()), 
+	ce.logger.InfoContext(ctx, "Iniciando consenso AI Multi-Cloud",
+		slog.String("thinker", ce.thinker.Name()),
 		slog.String("auditor", ce.auditor.Name()),
 	)
 

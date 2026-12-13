@@ -13,16 +13,16 @@ import (
 
 // ConsensusRequest represents the incoming JSON request for the consensus endpoint.
 type ConsensusRequest struct {
-	Context   string `json:"context"`             // The raw data or context for the AI.
-	Objective string `json:"objective"`           // The objective or problem to solve.
-	Thinker   string `json:"thinker,omitempty"`   // The primary AI provider (e.g., "gemini", "claude", "gpt").
-	Auditor   string `json:"auditor,omitempty"`   // The auditing AI provider (e.g., "gemini", "claude", "gpt").
+	Context   string `json:"context"`           // The raw data or context for the AI.
+	Objective string `json:"objective"`         // The objective or problem to solve.
+	Thinker   string `json:"thinker,omitempty"` // The primary AI provider (e.g., "gemini", "claude", "gpt").
+	Auditor   string `json:"auditor,omitempty"` // The auditing AI provider (e.g., "gemini", "claude", "gpt").
 }
 
 // ConsensusResponse represents the JSON response returned by the consensus endpoint.
 type ConsensusResponse struct {
-	ConsensusResult string `json:"consensus_result"`      // The final agreed-upon solution.
-	Error           string `json:"error,omitempty"`       // Error message, if any occurred.
+	ConsensusResult string `json:"consensus_result"` // The final agreed-upon solution.
+	Error           string `json:"error,omitempty"`  // Error message, if any occurred.
 }
 
 var logger *slog.Logger
@@ -72,7 +72,7 @@ func consensusHandler(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	result, err := engine.GenerateConsensus(ctx, req.Context, req.Objective)
-	
+
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -109,7 +109,7 @@ func main() {
 	mux.HandleFunc("/health", healthHandler)
 
 	logger.Info("Iniciando AI Consensus Gateway", slog.String("puerto", port))
-	
+
 	server := &http.Server{
 		Addr:         ":" + port,
 		Handler:      mux,
