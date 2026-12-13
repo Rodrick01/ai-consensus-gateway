@@ -1,31 +1,38 @@
-# AI Consensus Gateway
+# ai-consensus-gateway
 
-A professional, multi-cloud API Gateway that implements the **Dual-LLM Verification** architecture. 
+[![ci](https://github.com/Rodrick01/ai-consensus-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Rodrick01/ai-consensus-gateway/actions/workflows/ci.yml)
 
-It exposes a REST API that takes any context and objective, passes it to a "Thinker" LLM to generate a solution, and then passes that solution to an "Auditor" LLM to verify, correct, and validate it before returning the final response.
+A small REST gateway in Go. One LLM drafts an answer and a second one reviews it, for up to
+three rounds.
 
-## Features
-* **Agnostic & Generic:** Not tied to specific use cases. It accepts any text prompt.
-* **Multi-Cloud:** Choose which AI acts as the Thinker and which acts as the Auditor per request. Supported providers: Google Gemini (`gemini`), Anthropic Claude (`claude`), OpenAI GPT-4o (`gpt`).
-* **SRE Ready:** Built in Go with strict interface segregation, context timeouts, structured JSON logging, and Kubernetes-ready `/health` probes.
+Also in [Spanish](README.es.md) and [Latvian](README.lv.md).
 
-## Usage
+## How it works
 
-### 1. Set Environment Variables
+1. `POST /api/v1/consensus` takes a context and an objective.
+2. The "thinker" model writes a proposal.
+3. The "auditor" model answers `[APPROVED]`, or `[REJECTED]` with feedback.
+4. A rejected proposal goes back to the thinker with that feedback. After three rounds
+   without approval the request fails. A reply with neither prefix counts as a rejection.
+
+The providers are chosen per request: `gemini` (the default), `claude` or `gpt`.
+
+## Run
+
 ```bash
 export GEMINI_API_KEY="your-key"
 export ANTHROPIC_API_KEY="your-key"
 export OPENAI_API_KEY="your-key"
+go run .
 ```
 
-### 2. Run the Gateway
-```bash
-go run main.go
-```
+It listens on port 8080, or on `PORT` if it is set.
 
-### 3. API Endpoints
-- `GET /health`: Liveness/Readiness probe.
-- `POST /api/v1/consensus`: The main consensus endpoint.
+## API
+
+- `GET /health`: liveness and readiness probe.
+- `POST /api/v1/consensus`:
+
 ```json
 {
   "context": "Raw data goes here",
@@ -34,3 +41,19 @@ go run main.go
   "auditor": "gemini"
 }
 ```
+
+The answer is `{"consensus_result": "..."}`, or `{"error": "..."}` with status 500.
+
+## Tests
+
+`go test ./...` covers the consensus loop with scripted providers: approval, rejection and
+retry, giving up after three rounds, and provider errors. It also checks request validation
+and the health endpoint. No test calls a real provider.
+
+CI runs `gofmt`, `go vet`, `go build` and `go test` on every push.
+
+## Limits
+
+- No authentication and no rate limiting. Do not expose it as it is.
+- The HTTP handler builds its providers from the environment, so the full request path is
+  not tested end to end.
